@@ -12,27 +12,31 @@
 // MAC address exacta del Control Remoto
 uint8_t controlMac[] = {0x10, 0x00, 0x3B, 0xB0, 0x9C, 0x38};
 
-uint8_t mpuAddr = 0x68;
-int sclPin = 9;
-int sdaPin = 10;
-bool mpuReady = false;
+// Firma privada EL4X y canal Wi-Fi compartido
+const uint16_t SYSTEM_ID = 0xE14A;
+const uint8_t WIFI_CHANNEL = 6;
 
+const int MPU_ADDR = 0x68;
+const int sclPin = 9;
+const int sdaPin = 10;
 const float BRAKE_THRESHOLD = 0.4; 
-const float CRASH_THRESHOLD = 3.2; 
+const float CRASH_THRESHOLD = 3.0; 
 
 // --- CONFIGURACIÓN DE LA TIRA LED ---
+// --- CONFIGURACIÓN DE LA TIRA LED ---
 const int LED_STRIP_PIN = 6;
-const int NUM_LEDS = 144;
+const int NUM_LEDS = 110;
 Adafruit_NeoPixel strip(NUM_LEDS, LED_STRIP_PIN, NEO_GRB + NEO_KHZ800);
 
+// Orden: Stop (15) -> Derecha (38) -> Frontal Blanca (20) -> Izquierda (37) = 110 LEDs
 #define STOP_START  0
-#define STOP_END    35
-#define RIGHT_START 36
-#define RIGHT_END   71
-#define LAMP_START  72
-#define LAMP_END    107
-#define LEFT_START  108
-#define LEFT_END    143
+#define STOP_END    14   // 15 LEDs (0 al 14)
+#define RIGHT_START 15
+#define RIGHT_END   52   // 38 LEDs (15 al 52)
+#define LAMP_START  53
+#define LAMP_END    72   // 20 LEDs (53 al 72)
+#define LEFT_START  73
+#define LEFT_END    109  // 37 LEDs (73 al 109)
 
 uint32_t colorBlack  = strip.Color(0, 0, 0);
 uint32_t colorWhite  = strip.Color(255, 255, 255);
@@ -48,37 +52,43 @@ const int ledBLE = 3;
 const int buzzerLeft = 5;
 const int buzzerRight = 20; 
 
+// Estructuras de datos ESP-NOW (Estado absoluto)
 typedef struct control_message {
-  bool clickLeft;
-  bool clickRight;
-  bool clickCancel;
-  bool clickLamp;
-  bool clickHazard;
+  uint16_t magicID;
+  uint8_t targetState;
+  bool targetLamp;
+  bool cancelSOS;
+  uint8_t cmdId;
   uint8_t batteryPercent; 
 } control_message;
 
 typedef struct helmet_message {
+  uint16_t magicID;
+  uint8_t confirmedState;
+  bool confirmedLamp;
+  uint8_t confirmedCmdId;
   bool isSOS;
 } helmet_message;
 
 control_message receivedData;
 helmet_message helmetData;
 
-enum DirectionState { STATE_OFF, STATE_LEFT, STATE_RIGHT, STATE_HAZARD, STATE_SOS };
-DirectionState currentState = STATE_OFF;
+enum DirectionState : uint8_t { STATE_OFF = 0, STATE_LEFT = 1, STATE_RIGHT = 2, STATE_HAZARD = 3, STATE_SOS = 4 };
+volatile DirectionState currentState = STATE_OFF;
 
-bool isLampOn = false;
-uint8_t remoteBattery = 0;
+volatile bool isLampOn = false;
+volatile uint8_t lastCmdId = 0;
+volatile uint8_t remoteBattery = 0;
 uint8_t helmetBattery = 0;
 
 unsigned long previousTime = 0;
-unsigned long lastEspNowRecv = 0;
+volatile unsigned long lastEspNowRecv = 0;
 unsigned long lastBleSend = 0;
 unsigned long prevBleBlink = 0;
 unsigned long prevStrobeTime = 0;
 unsigned long lastStripUpdate = 0;
 unsigned long lastMpuRead = 0;
-unsigned long lastMpuPrint = 0;
+unsigned long lastSosBeacon = 0;
 const int blinkInterval = 400;
 bool flashState = false;
 bool bleBlinkState = LOW;
@@ -102,6 +112,15 @@ esp_now_peer_info_t remotePeerInfo;
 #define SERVICE_UUID        "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
 #define CHARACTERISTIC_UUID "beb5483e-36e1-4688-b7f5-ea07361b26a8"
 
+void sendHelmetConfirmation() {
+  helmetData.magicID = SYSTEM_ID;
+  helmetData.confirmedState = (uint8_t)currentState;
+  helmetData.confirmedLamp = isLampOn;
+  helmetData.confirmedCmdId = lastCmdId;
+  helmetData.isSOS = (currentState == STATE_SOS);
+  esp_now_send(controlMac, (uint8_t *) &helmetData, sizeof(helmetData));
+}
+
 class MyServerCallbacks: public BLEServerCallbacks {
     void onConnect(BLEServer* pServer) { deviceConnected = true; };
     void onDisconnect(BLEServer* pServer) { deviceConnected = false; BLEDevice::startAdvertising(); }
@@ -112,9 +131,8 @@ class MyCharacteristicCallbacks: public BLECharacteristicCallbacks {
       String rxValue = pChar->getValue();
       if (rxValue.indexOf("CANCEL_ALARM") != -1 && currentState == STATE_SOS) {
           currentState = STATE_OFF; 
-          helmetData.isSOS = false;
           crashCounter = 0;
-          esp_now_send(controlMac, (uint8_t *) &helmetData, sizeof(helmetData));
+          sendHelmetConfirmation();
       }
     }
 };
@@ -122,100 +140,57 @@ class MyCharacteristicCallbacks: public BLECharacteristicCallbacks {
 void onDataRecv(const esp_now_recv_info_t * info, const uint8_t *incomingData, int len) {
   if (len == sizeof(control_message)) {
     memcpy(&receivedData, incomingData, sizeof(receivedData));
+    if (receivedData.magicID != SYSTEM_ID) return;
+
     remoteBattery = receivedData.batteryPercent;
     lastEspNowRecv = millis();
+    lastCmdId = receivedData.cmdId;
 
-    if (receivedData.clickHazard && receivedData.clickCancel) {
-      if (currentState == STATE_SOS) {
-        currentState = STATE_OFF;
-        helmetData.isSOS = false;
-        crashCounter = 0;
-        esp_now_send(controlMac, (uint8_t *) &helmetData, sizeof(helmetData));
-        return; 
-      }
+    if (receivedData.cancelSOS && currentState == STATE_SOS) {
+      currentState = STATE_OFF;
+      crashCounter = 0;
     }
 
-    if (currentState == STATE_SOS) return;
+    if (currentState != STATE_SOS) {
+      if (receivedData.targetState <= STATE_HAZARD) {
+        currentState = (DirectionState)receivedData.targetState;
+      }
+      isLampOn = receivedData.targetLamp;
+    }
 
-    if (receivedData.clickLeft) currentState = STATE_LEFT;
-    if (receivedData.clickRight) currentState = STATE_RIGHT;
-    if (receivedData.clickCancel) currentState = STATE_OFF;
-    if (receivedData.clickLamp) isLampOn = !isLampOn; 
-    if (receivedData.clickHazard) currentState = (currentState == STATE_HAZARD) ? STATE_OFF : STATE_HAZARD;
+    // Responde inmediatamente confirmando el estado al Control para detener sus reintentos
+    sendHelmetConfirmation();
   }
-}
-
-bool probeI2C(int sda, int scl, uint8_t addr) {
-  Wire.end();
-  delay(20);
-  Wire.begin(sda, scl);
-  Wire.setClock(50000); // 50kHz ultra-estable para líneas sin pull-ups fuertes
-  Wire.beginTransmission(addr);
-  return (Wire.endTransmission() == 0);
 }
 
 void initMPU6500() {
-  int sdaOptions[2] = {10, 9};
-  int sclOptions[2] = {9, 10};
-  uint8_t addrOptions[2] = {0x68, 0x69};
-
-  for (int p = 0; p < 2; p++) {
-    for (int a = 0; a < 2; a++) {
-      if (probeI2C(sdaOptions[p], sclOptions[p], addrOptions[a])) {
-        sdaPin = sdaOptions[p];
-        sclPin = sclOptions[p];
-        mpuAddr = addrOptions[a];
-        mpuReady = true;
-        Serial.print("MPU ENCONTRADO! SDA="); Serial.print(sdaPin);
-        Serial.print(" SCL="); Serial.print(sclPin);
-        Serial.print(" ADDR=0x"); Serial.println(mpuAddr, HEX);
-        break;
-      }
-    }
-    if (mpuReady) break;
-  }
-
-  if (!mpuReady) {
-    Serial.println("ERROR: MPU6500 no responde (revisar soldadura o pull-ups 4.7k en SDA/SCL).");
-    return;
-  }
-
-  // Despertar MPU6500
-  Wire.beginTransmission(mpuAddr);
+  Wire.begin(sdaPin, sclPin);
+  Wire.setClock(100000);
+  
+  Wire.beginTransmission(MPU_ADDR);
   Wire.write(0x6B); 
   Wire.write(0x00); 
   Wire.endTransmission(true);
 
-  // Configurar rango del acelerometro a +-8g (Registro 0x1C -> 0x10)
-  Wire.beginTransmission(mpuAddr);
+  Wire.beginTransmission(MPU_ADDR);
   Wire.write(0x1C); 
   Wire.write(0x10); 
   Wire.endTransmission(true);
 }
 
 bool readAccelData(float &outX, float &outY, float &outZ) {
-  outX = 0.0;
-  outY = 0.0;
-  outZ = 1.0;
+  outX = 0.0; outY = 0.0; outZ = 1.0;
 
-  if (!mpuReady) return false;
-
-  Wire.beginTransmission(mpuAddr);
+  Wire.beginTransmission(MPU_ADDR);
   Wire.write(0x3B); 
-  if (Wire.endTransmission(false) != 0) {
-    return false;
-  }
+  if (Wire.endTransmission(false) != 0) return false;
   
-  uint8_t bytesRead = Wire.requestFrom(mpuAddr, (uint8_t)6, (uint8_t)true);
-  if (bytesRead != 6) {
-    return false;
-  }
+  if (Wire.requestFrom(MPU_ADDR, 6, true) != 6) return false;
 
   int16_t rawX = (Wire.read() << 8) | Wire.read();
   int16_t rawY = (Wire.read() << 8) | Wire.read();
   int16_t rawZ = (Wire.read() << 8) | Wire.read();
 
-  // Descartar tramas corruptas (0xFFFF, 0x0000 o saturacion electrica 0x8000 = -32768)
   if ((rawX == -1 && rawY == -1 && rawZ == -1) ||
       (rawX == 0 && rawY == 0 && rawZ == 0) ||
       abs(rawX) >= 32760 || abs(rawY) >= 32760 || abs(rawZ) >= 32760) {
@@ -236,7 +211,7 @@ void fillSegment(int start, int end, uint32_t color) {
 
 void setup() {
   Serial.begin(115200);
-  delay(500);
+  delay(300);
   
   pinMode(ledPower, OUTPUT); 
   pinMode(ledEspNow, OUTPUT); 
@@ -252,7 +227,7 @@ void setup() {
   analogReadResolution(12);
   initMPU6500();
 
-  // 1. PRIMERO: INICIALIZAR BLE
+  // 1. PRIMERO: BLE
   BLEDevice::init("Casco-Inteligente");
   pServer = BLEDevice::createServer();
   pServer->setCallbacks(new MyServerCallbacks());
@@ -271,22 +246,17 @@ void setup() {
   pAdvertising->setMinPreferred(0x06); 
   BLEDevice::startAdvertising();
 
-  // 2. SEGUNDO: INICIALIZAR WI-FI Y ESP-NOW
+  // 2. SEGUNDO: WI-FI Y ESP-NOW
   WiFi.mode(WIFI_MODE_STA);
   WiFi.setSleep(false);
-  esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
+  esp_wifi_set_channel(WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
 
-  Serial.print("MAC real de este Helmet: ");
-  Serial.println(WiFi.macAddress());
-
-  if (esp_now_init() != ESP_OK) {
-    Serial.println("Error iniciando ESP-NOW");
-  } else {
+  if (esp_now_init() == ESP_OK) {
     esp_now_register_recv_cb(onDataRecv);
 
     memset(&remotePeerInfo, 0, sizeof(remotePeerInfo));
     memcpy(remotePeerInfo.peer_addr, controlMac, 6);
-    remotePeerInfo.channel = 1;
+    remotePeerInfo.channel = WIFI_CHANNEL;
     remotePeerInfo.encrypt = false;
     esp_now_add_peer(&remotePeerInfo);
   }
@@ -322,7 +292,6 @@ void loop() {
     pCharacteristic->notify();
   }
 
-  // Leer el acelerómetro cada 20 ms (50 Hz) para evitar saturar el bus I2C
   if (currentTime - lastMpuRead >= 20) {
     lastMpuRead = currentTime;
     validRead = readAccelData(gX, gY, gZ);
@@ -332,15 +301,12 @@ void loop() {
       if (gTotal > CRASH_THRESHOLD) {
         crashCounter++;
         if (crashCounter >= 3 && currentState != STATE_SOS) {
-          Serial.print("¡IMPACTO REAL CONFIRMADO! gTotal = ");
-          Serial.println(gTotal);
           currentState = STATE_SOS;
           sosIndex = 0; 
           previousSosTime = currentTime;
           
           if (deviceConnected) { pCharacteristic->setValue("CRASH"); pCharacteristic->notify(); }
-          helmetData.isSOS = true;
-          esp_now_send(controlMac, (uint8_t *) &helmetData, sizeof(helmetData));
+          sendHelmetConfirmation();
         }
       } else {
         crashCounter = 0;
@@ -349,18 +315,14 @@ void loop() {
       crashCounter = 0;
     }
   }
-
-  if (currentTime - lastMpuPrint >= 1000) {
-    lastMpuPrint = currentTime;
-    float gTotal = sqrt(gX * gX + gY * gY + gZ * gZ);
-    Serial.print("I2C OK: "); Serial.print(validRead ? "SI" : "NO");
-    Serial.print(" | gX: "); Serial.print(gX);
-    Serial.print(" gY: "); Serial.print(gY);
-    Serial.print(" gZ: "); Serial.print(gZ);
-    Serial.print(" | gTotal: "); Serial.println(gTotal);
-  }
   
   if (currentState == STATE_SOS) {
+    // Reenvía aviso SOS al control cada 300 ms hasta que sea cancelado
+    if (currentTime - lastSosBeacon >= 300) {
+      lastSosBeacon = currentTime;
+      sendHelmetConfirmation();
+    }
+
     if (currentTime - previousSosTime >= sosPattern[sosIndex]) {
       previousSosTime = currentTime; sosIndex++;
       if (sosIndex >= sosPatternLength) sosIndex = 0;
@@ -372,10 +334,8 @@ void loop() {
     digitalWrite(buzzerLeft, currentSosState); 
     digitalWrite(buzzerRight, currentSosState);
   } else {
-    // 1. Luz de Frente (Lámpara)
     fillSegment(LAMP_START, LAMP_END, isLampOn ? colorWhite : colorBlack);
 
-    // 2. Luz de Freno
     if (validRead && (gY > BRAKE_THRESHOLD || gY < -BRAKE_THRESHOLD)) {
       if (currentTime - prevStrobeTime >= 50) {
         prevStrobeTime = currentTime;
@@ -386,13 +346,11 @@ void loop() {
       fillSegment(STOP_START, STOP_END, colorDimRed); 
     }
 
-    // 3. Temporizador para Direccionales / Intermitentes
     if (currentTime - previousTime >= blinkInterval) {
       previousTime = currentTime; 
       flashState = !flashState;
     }
 
-    // 4. Lógica de Direccionales
     if (currentState == STATE_LEFT) {
       fillSegment(LEFT_START, LEFT_END, flashState ? colorYellow : colorBlack);
       fillSegment(RIGHT_START, RIGHT_END, colorBlack);
@@ -416,7 +374,8 @@ void loop() {
     }
   }
 
-  if (currentTime - lastStripUpdate >= 33) {
+  // Actualización a ~40 FPS para liberar CPU y radio
+  if (currentTime - lastStripUpdate >= 25) {
     lastStripUpdate = currentTime;
     strip.show(); 
   }
